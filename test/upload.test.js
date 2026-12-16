@@ -43,7 +43,7 @@ async function fixture(t) {
     const view = { file: source, editor: { getValue: () => content, setValue: text => { content = text; } } };
     plugin.app = {
         vault: {
-            adapter: { getBasePath: () => vault }, readBinary: async f => Buffer.from(f.name),
+            configDir: '.obsidian', adapter: { getBasePath: () => vault }, readBinary: async f => Buffer.from(f.name),
             delete: async file => deleted.push(file.name)
         },
         workspace: { getActiveViewOfType: () => view },
@@ -150,4 +150,66 @@ test('API is default, uploads original bytes, keeps private links, rejects HTML 
     await plugin.handleImageUpload(files[0]);
     assert.match(view.editor.getValue(), /!\[\[a.png/);
     assert.deepEqual(deleted, []);
+});
+
+test('managed cache rebuilds inside a Git vault without modifying its repository', async t => {
+    const { plugin, auth, dir } = await withGit(t);
+    const vault = plugin.app.vault.adapter.getBasePath();
+    const git = (...args) => execFileSync('git', ['-C', vault, ...args], { encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'notes');
+    fs.writeFileSync(path.join(vault, '.gitignore'), '/.obsidian/plugins/notepix-ssh/cache/\n');
+    git('add', '.gitignore');
+    git('commit', '-qm', 'notes');
+    const head = git('rev-parse', 'HEAD');
+    await auth.change(plugin.settings.folderPath + 'new.png', Buffer.from('test'));
+    assert.equal(auth.directory, fs.realpathSync(path.join(vault, '.obsidian/plugins/notepix-ssh/cache/pictures.git')));
+    assert.equal(fs.existsSync(path.join(dir, 'cache')), false);
+    fs.rmSync(auth.directory, { recursive: true });
+    assert.equal((await auth.list())[0].path, plugin.settings.folderPath + 'new.png');
+    assert.equal(git('rev-parse', 'HEAD'), head);
+    assert.equal(git('status', '--porcelain'), '');
+});
+
+test('rejects cache symlink before writing outside the plugin', async t => {
+    const { plugin, auth, dir } = await withGit(t);
+    const pluginRoot = path.join(plugin.app.vault.adapter.getBasePath(), '.obsidian/plugins/notepix-ssh');
+    fs.mkdirSync(pluginRoot, { recursive: true });
+    fs.symlinkSync(dir, path.join(pluginRoot, 'cache'), 'dir');
+    await assert.rejects(auth.prepare(), /Unsafe SSH cache/);
+    assert.equal(fs.existsSync(path.join(dir, 'pictures.git')), false);
+});
+
+test('bulk retry skips local-only images but uploads the pending one and replaces its link', async t => {
+    const { plugin, source, files, view, deleted, auth } = await withGit(t);
+    plugin.settings.deleteLocal = true;
+    files[0].path = '笔记附件/本地图片/子目录/a.png';
+    files[1].path = '笔记附件/待传图片/b.png';
+    await plugin.uploadAllLocalImagesInNote(source);
+    assert.match(view.editor.getValue(), /^!\[\[a.png\|120\]\]\n!\[\]\(https:/);
+    assert.deepEqual(deleted, ['b.png']);
+    assert.equal((await auth.list()).length, 1);
+});
+
+test('image drops go to the pending folder, non-images keep native behavior', async t => {
+    const { plugin, view } = await fixture(t);
+    const created = [];
+    const vault = plugin.app.vault;
+    vault.createFolder = async () => {};
+    vault.adapter.exists = async () => false;
+    vault.createBinary = async path => {
+        created.push(path);
+        return { path, name: path.split('/').pop() };
+    };
+    view.file.basename = '工作笔记';
+    view.editor.replaceSelection = () => {};
+    const event = name => ({
+        dataTransfer: { files: [{ name, arrayBuffer: async () => new ArrayBuffer(1) }] },
+        preventDefault() { this.defaultPrevented = true; }
+    });
+    const pdf = event('a.pdf'), img = event('a.png');
+    t.after(() => plugin.onunload());
+    await plugin.handleDrop(pdf, view.editor);
+    await plugin.handleDrop(img, view.editor);
+    assert.ok(!pdf.defaultPrevented && img.defaultPrevented);
+    assert.deepEqual(created, ['笔记附件/待传图片/工作笔记-1.png']);
 });

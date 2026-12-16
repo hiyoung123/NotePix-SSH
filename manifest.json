@@ -1,7 +1,7 @@
 {
 	"id": "notepix-ssh",
 	"name": "NotePix SSH",
-	"version": "1.6.0",
+	"version": "1.7.0",
 	"minAppVersion": "0.15.0",
 	"description": "Upload images via GitHub API or desktop Git over SSH. Personal fork of NotePix with public Raw and CDN links.",
 	"author": "AyushParkara, hiyoung123",

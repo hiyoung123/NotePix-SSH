@@ -98,16 +98,16 @@ async function decrypt(encryptedString, password) {
 // A dedicated bare cache and a temporary index isolate each operation from
 // working copies. Only commits based on the freshly fetched remote can be pushed.
 class NotePixGit {
-    constructor(settings, vaultRoot, folders) {
+    constructor(settings, vaultRoot, folders, configDir) {
         if (isMobile) throw new Error("Git SSH requires Obsidian Desktop.");
-        const { githubUser: owner, repoName: repo, branchName: branch, sshDirectory: directory } = settings;
+        const { githubUser: owner, repoName: repo, branchName: branch } = settings;
         if (!/^[a-z\d][a-z\d-]*$/i.test(owner) || !/^[\w.-]+$/.test(repo) || /^\.{1,2}$/.test(repo)
-            || !/^[\w][\w./-]*$/.test(branch) || !directory || !require('path').isAbsolute(directory)) {
-            throw new Error("Check the owner, repository, branch and absolute SSH cache directory.");
+            || !/^[\w][\w./-]*$/.test(branch) || !vaultRoot || !configDir || /[\\/]/.test(configDir) || /^\.{1,2}$/.test(configDir)) {
+            throw new Error("Check the owner, repository, branch and vault configuration folder.");
         }
         if (settings.repoVisibility !== 'public') throw new Error("Git SSH requires an explicitly public image repository.");
         if (settings.useCdn && branch.includes('/')) throw new Error("Use Raw URLs for a branch containing slashes.");
-        Object.assign(this, { owner, repo, branch, directory, vaultRoot, folders });
+        Object.assign(this, { owner, repo, branch, vaultRoot, folders, configDir });
         this.remote = 'git@github.com:' + owner + '/' + repo + '.git';
         this.ref = 'refs/heads/' + branch;
     }
@@ -138,12 +138,16 @@ class NotePixGit {
     async prepare() {
         const fs = require('fs').promises, path = require('path');
         const root = await fs.realpath(this.vaultRoot);
-        const target = path.resolve(this.directory);
-        const insideVault = p => p === root || p.startsWith(root + path.sep);
-        if (insideVault(target)) throw new Error("Choose a cache directory outside the vault.");
-        await fs.mkdir(target, { recursive: true, mode: 0o700 });
-        this.directory = await fs.realpath(target);
-        if (insideVault(this.directory)) throw new Error("The cache points into the vault.");
+        // Only the plugin's own cache may contain the bare repository. Check each
+        // component before creating descendants so a symlink cannot redirect writes.
+        let dir = root;
+        for (const name of [this.configDir, 'plugins', 'notepix-ssh', 'cache', this.repo + '.git']) {
+            dir = path.join(dir, name);
+            try { await fs.mkdir(dir, { mode: 0o700 }); }
+            catch (e) { if (e.code !== 'EEXIST') throw e; }
+            if (!(await fs.lstat(dir)).isDirectory()) throw new Error('Unsafe SSH cache directory: ' + dir);
+        }
+        this.directory = dir;
         const files = await fs.readdir(this.directory);
         if (files.length === 0) {
             await this.git(['init', '--bare', '.']);
@@ -151,7 +155,7 @@ class NotePixGit {
         } else if (!files.includes('HEAD') || !files.includes('config') ||
             await this.git(['rev-parse', '--is-bare-repository']) !== 'true' ||
             await this.git(['config', '--local', '--get', 'notepix.remote']) !== this.remote) {
-            throw new Error("Use an empty directory or the NotePix SSH cache for this repository.");
+            throw new Error("The plugin cache belongs to another repository or is invalid. Check the configured owner and repository.");
         }
         await this.git(['check-ref-format', this.ref]);
     }
@@ -209,9 +213,12 @@ class NotePixGit {
 }
 
 
+const LOCAL_IMAGES = '笔记附件/本地图片';
+const PENDING_IMAGES = '笔记附件/待传图片';
+const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp', 'svg', 'webp', 'avif']);
+
 var DEFAULT_SETTINGS = {
     uploadMethod: "api",
-    sshDirectory: "",
     githubUser: "",
     repoName: "",
     encryptedToken: "",
@@ -223,8 +230,8 @@ var DEFAULT_SETTINGS = {
     repoVisibility: 'auto',
     repoHistory: [],
     uploadOnPaste: 'always',
-    localImageFolder: 'notepix-local',
-    uploadImageFolder: 'notepix-uploads',
+    localImageFolder: LOCAL_IMAGES,
+    uploadImageFolder: PENDING_IMAGES,
     autoUpload: true,
     extraWatchedFolders: '',
     extraWatchedList: [],
@@ -531,10 +538,20 @@ var MyPlugin = class extends import_obsidian.Plugin {
     getPrimaryLocalFolderPath() {
         const fromList = (Array.isArray(this.settings.localOnlyList) && this.settings.localOnlyList.length > 0)
             ? (this.settings.localOnlyList[0]?.path || this.settings.localOnlyList[0] || '')
-            : (this.settings.localImageFolder || 'notepix-local');
-        const cleaned = this.normalizeVaultPath(fromList || 'notepix-local');
-        return cleaned || 'notepix-local';
+            : (this.settings.localImageFolder || LOCAL_IMAGES);
+        const cleaned = this.normalizeVaultPath(fromList || LOCAL_IMAGES);
+        return cleaned || LOCAL_IMAGES;
     }
+    isLocalImage(filePath) {
+        const folders = [this.settings.localImageFolder || LOCAL_IMAGES,
+            ...(this.settings.localOnlyFolders || '').split(','),
+            ...(this.settings.localOnlyList || []).map(item => item?.path || item)];
+        return folders.some(folder => {
+            const name = typeof folder === 'string' && this.normalizeVaultPath(folder.trim());
+            return name && filePath.startsWith(name + '/');
+        }) || !!this.getPortableMainFolderForNote(filePath);
+    }
+
     async ensureFolderExists(folderPath) {
         if (!folderPath) return;
         try {
@@ -678,6 +695,11 @@ var MyPlugin = class extends import_obsidian.Plugin {
         }
         this.addSettingTab(new GitHubUploaderSettingTab(this.app, this));
 
+        if (this.usesSSH) {
+            await this.ensureFolderExists(this.settings.uploadImageFolder || PENDING_IMAGES);
+            await this.ensureFolderExists(this.getPrimaryLocalFolderPath());
+        }
+
         // Initialize an in-memory cache for private images
         this.imageCache = new Map();
 
@@ -790,38 +812,21 @@ var MyPlugin = class extends import_obsidian.Plugin {
             this.app.workspace.on("editor-paste", this.handlePaste.bind(this))
         );
 
+        // Keep normal vault attachments out of the upload queue.
+        this.registerEvent(this.app.workspace.on('editor-drop', (evt, editor) => this.handleDrop(evt, editor)));
+
         // Vault create watcher (baseline + captureFilePlaceholder + handleDeclinedUpload)
         this.registerEvent(
             this.app.vault.on("create", async (file) => {
                 if (!(file instanceof import_obsidian.TFile)) return;
-                const imageExtensions = ["png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "avif"];
-                if (!imageExtensions.includes(file.extension.toLowerCase())) return;
-
-                const filePathNorm = file.path.replace(/\\\\/g, "/");
-                // Portable local folders (opt-in): never auto-upload anything inside a
-                // designated main folder. Uses the same match rule as note detection
-                // (prefix + "/"), so images in "<mainFolder>/photos/..." are skipped.
-                if (this.settings.portableLocalEnabled && Array.isArray(this.settings.portableLocalList)) {
-                    const inPortable = this.settings.portableLocalList.some((entry) => {
-                        const folder = this.normalizeVaultPath((entry && (entry.path || entry)) || '');
-                        return folder && (filePathNorm === folder || filePathNorm.startsWith(folder + "/"));
-                    });
-                    if (inPortable) return;
-                }
-                const localOnly = (Array.isArray(this.settings.localOnlyList) && this.settings.localOnlyList.length > 0
-                    ? this.settings.localOnlyList
-                    : (this.settings.localOnlyFolders || this.settings.localImageFolder || 'notepix-local').split(','))
-                    .map(s => (typeof s === 'string' ? s : s.path || ''))
-                    .map(s => (s || '').trim())
-                    .filter(Boolean)
-                    .map(s => s.replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, ""));
-                // Always ignore any local-only folders (explicitly not for upload)
-                if (localOnly.some(ign => filePathNorm === ign || filePathNorm.startsWith(ign + "/"))) return;
+                if (this.app.workspace.layoutReady === false || !IMAGE_EXTENSIONS.has(file.extension.toLowerCase())) return;
+                const filePathNorm = this.normalizeVaultPath(file.path);
+                if (this.isLocalImage(filePathNorm)) return;
 
                 // Only auto-upload if enabled and inside a watched folder
                 if (!this.settings.autoUpload) return;
 
-                const uploadNorm = (this.settings.uploadImageFolder || 'notepix-uploads')
+                const uploadNorm = (this.settings.uploadImageFolder || PENDING_IMAGES)
                     .replace(/\\\\/g, "/")
                     .replace(/^\/+|\/+$/g, "");
                 const extra = (Array.isArray(this.settings.extraWatchedList) && this.settings.extraWatchedList.length > 0
@@ -917,16 +922,25 @@ var MyPlugin = class extends import_obsidian.Plugin {
             this.legacyUnresolvedUntil.clear();
         }
     }
-    async handlePaste(evt) {
-        const files = evt.clipboardData?.files;
-        if (!files || files.length === 0) {
-            return;
-        }
-        const imageFile = Array.from(files).find(file => file.type.startsWith("image/"));
-        if (!imageFile) {
-            return;
-        }
+    async handleDrop(evt, editor) {
+        if (evt.defaultPrevented || !this.settings.autoUpload || !this.app.workspace.getActiveViewOfType(import_obsidian.MarkdownView)) return;
+        const files = Array.from(evt.dataTransfer?.files || []);
+        if (!files.length || !files.every(f => IMAGE_EXTENSIONS.has(f.name.split('.').pop().toLowerCase()))) return;
+        const offset = editor.cm?.posAtCoords?.({ x: evt.clientX, y: evt.clientY });
+        if (offset != null) editor.setCursor(editor.offsetToPos(offset));
+        evt.preventDefault();
+        for (const file of files) await this.insertImage(file);
+    }
 
+    async handlePaste(evt) {
+        if (evt.defaultPrevented) return;
+        const files = Array.from(evt.clipboardData?.files || []);
+        if (!files.length || !files.every(f => f.type.startsWith("image/"))) return;
+        evt.preventDefault();
+        for (const file of files) await this.insertImage(file);
+    }
+
+    async insertImage(imageFile) {
         // Portable local folders (opt-in): if the active note is inside a designated
         // main folder, keep the image LOCAL (never upload). Checked first, returns
         // before any GitHub/upload logic.
@@ -934,35 +948,12 @@ var MyPlugin = class extends import_obsidian.Plugin {
         const portableMain = activeViewForPortable?.file
             ? this.getPortableMainFolderForNote(activeViewForPortable.file.path)
             : null;
-        if (portableMain) {
-            evt.preventDefault();
-            await this.saveImagePortable(imageFile, portableMain);
-            return;
-        }
-
-        // If uploadOnPaste is 'always', just upload and finish.
-        if (this.settings.uploadOnPaste === 'always') {
-            evt.preventDefault();
-            await this.uploadPastedImage(imageFile);
-            return;
-        }
-
-        // If uploadOnPaste is 'ask', we begin the full logic.
+        if (portableMain) return this.saveImagePortable(imageFile, portableMain);
         if (this.settings.uploadOnPaste === 'ask') {
-            evt.preventDefault(); // Take control of the paste event.
-
             const modal = new ConfirmationModal(this.app, "Upload Image?", "Do you want to upload this image to GitHub?");
-            const confirmed = await modal.open();
-
-            if (confirmed) {
-                // If confirmed, proceed with the upload.
-                await this.uploadPastedImage(imageFile);
-            } else {
-                // If not confirmed, save the image locally.
-                await this.saveImageLocally(imageFile);
-            }
+            if (!await modal.open()) return this.saveImageLocally(imageFile);
         }
-        // If uploadOnPaste is set to something else, do nothing and let Obsidian handle it.
+        await this.uploadPastedImage(imageFile);
     }
 
     async uploadPastedImage(imageFile) {
@@ -974,7 +965,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
             return;
         }
 
-        const uploadFolder = (this.settings.uploadImageFolder || 'notepix-uploads')
+        const uploadFolder = (this.settings.uploadImageFolder || PENDING_IMAGES)
             .replace(/\\\\/g, "/")
             .replace(/^\/+|\/+$/g, "");
         try {
@@ -1035,20 +1026,8 @@ var MyPlugin = class extends import_obsidian.Plugin {
             return;
         }
 
-        // Determine destination local-only folder (first of list or legacy field)
-        const localOnlyFirst = (Array.isArray(this.settings.localOnlyList) && this.settings.localOnlyList.length > 0)
-            ? (this.settings.localOnlyList[0]?.path || this.settings.localOnlyList[0] || '')
-            : (this.settings.localImageFolder || 'notepix-local');
-        // Normalize to a clean, vault-relative POSIX path
-        const folderPath = (localOnlyFirst || 'notepix-local')
-            .replace(/\\\\/g, "/")
-            .replace(/^\/+|\/+$/g, "");
-        // Ensure the folder exists
-        try {
-            await this.app.vault.createFolder(folderPath);
-        } catch (e) {
-            // Folder already exists, which is fine
-        }
+        const folderPath = this.getPrimaryLocalFolderPath();
+        await this.ensureFolderExists(folderPath);
 
         const noteName = activeView.file ? activeView.file.basename : 'Untitled';
         const extension = imageFile.name.split('.').pop() || 'png';
@@ -1148,7 +1127,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
     async getOperationAuth() {
         if (!this.usesSSH) return this.getToken();
         try {
-            return new NotePixGit(this.settings, this.app.vault.adapter.getBasePath?.(), this.getManagedRepoFolders());
+            return new NotePixGit(this.settings, this.app.vault.adapter.getBasePath?.(), this.getManagedRepoFolders(), this.app.vault.configDir);
         } catch (error) {
             new import_obsidian.Notice(error.message);
             return null;
@@ -1579,6 +1558,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
     }
 
     async handleImageUpload(file, isPaste = false) {
+        if (this.isLocalImage(file.path || '')) return;
         if (!this.settings.githubUser || !this.settings.repoName) {
             new import_obsidian.Notice("GitHub User and Repo Name must be configured.");
             return;
@@ -1838,7 +1818,6 @@ var MyPlugin = class extends import_obsidian.Plugin {
     // before the URL so ![caption|200](url) keeps the original display. Already
     // remote links (http/https/obsidian) and non-image targets are skipped.
     collectLocalImageEmbeds(content, activeFile) {
-        const imageExtensions = ["png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "avif"];
         const entries = [];
         const seenSources = new Set();
 
@@ -1866,7 +1845,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
             const decoded = (() => { try { return decodeURIComponent(linkPath); } catch (_) { return linkPath; } })();
             const dest = this.app.metadataCache.getFirstLinkpathDest(decoded, activeFile.path);
             if (!(dest instanceof import_obsidian.TFile)) continue;
-            if (!imageExtensions.includes((dest.extension || '').toLowerCase())) continue;
+            if (this.isLocalImage(dest.path) || !IMAGE_EXTENSIONS.has((dest.extension || '').toLowerCase())) continue;
 
             seenSources.add(source);
             entries.push({ source, file: dest, alt: alt || '' });
@@ -4000,6 +3979,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
 
     async loadSettings() {
         this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+        delete this.settings.sshDirectory; // v1.6 stored a machine-specific absolute path.
     }
     async saveSettings() {
         await this.saveData(this.settings);
@@ -4115,7 +4095,7 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
         // UI state: reveal extra folders input only when requested or already set
         this.showExtraFolders = (this.plugin.settings.extraWatchedFolders || "").trim().length > 0;
         // Track last valid upload folder for inline validation
-        this.lastValidUploadFolder = this.plugin.settings.uploadImageFolder || 'notepix-uploads';
+        this.lastValidUploadFolder = this.plugin.settings.uploadImageFolder || PENDING_IMAGES;
     }
     display() {
         const { containerEl } = this;
@@ -4136,12 +4116,8 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
             });
         if (this.plugin.usesSSH) {
             new import_obsidian.Setting(containerEl)
-                .setName("SSH cache directory / 图床缓存目录")
-                .setDesc("Absolute path to a new, empty folder outside the vault. Only public repositories are supported. No Token is used.")
-                .addText(t => t.setValue(this.plugin.settings.sshDirectory).onChange(async value => {
-                    this.plugin.settings.sshDirectory = value.trim();
-                    await this.plugin.saveSettings();
-                }));
+                .setName("SSH cache / 图床缓存")
+                .setDesc(this.app.vault.configDir + "/plugins/notepix-ssh/cache/ · 自动管理，可重建。");
         }
         new import_obsidian.Setting(containerEl)
             .setName("Test connection / 测试连接")
@@ -4321,10 +4297,10 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
                 }));
 
         const localPrimarySetting = new import_obsidian.Setting(containerEl)
-            .setName("Local image folder")
+            .setName("Local image folder / 本地图片")
             .setDesc("The primary folder where images will be saved when you choose not to upload them.")
             .addText(text => text
-                .setPlaceholder("notepix-local")
+                .setPlaceholder(LOCAL_IMAGES)
                 .setValue(this.plugin.settings.localImageFolder)
                 .onChange(async (value) => {
                     this.plugin.settings.localImageFolder = value;
@@ -4375,7 +4351,7 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
 
             const save = async () => {
                 // Enforce mutual exclusivity for non-empty paths only; keep empty rows so +Add works
-                const uploadNorm = (this.plugin.settings.uploadImageFolder || 'notepix-uploads').replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, "");
+                const uploadNorm = (this.plugin.settings.uploadImageFolder || PENDING_IMAGES).replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, "");
                 const extra = (Array.isArray(this.plugin.settings.extraWatchedList) && this.plugin.settings.extraWatchedList.length > 0
                     ? this.plugin.settings.extraWatchedList.map(e => e?.path || '')
                     : (this.plugin.settings.extraWatchedFolders || '').split(','))
@@ -4486,18 +4462,18 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
         }
 
         const uploadSetting = new import_obsidian.Setting(containerEl)
-            .setName("Upload image folder")
+            .setName("Upload image folder / 待传图片")
             .setDesc("Default folder where NotePix saves images that will be uploaded.");
         uploadSetting.addText(text => {
             text
-                .setPlaceholder("notepix-uploads")
-                .setValue(this.plugin.settings.uploadImageFolder || 'notepix-uploads')
+                .setPlaceholder(PENDING_IMAGES)
+                .setValue(this.plugin.settings.uploadImageFolder || PENDING_IMAGES)
                 .onChange(async (value) => {
                     const val = (value || '').replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, "").trim();
                     // Build local-only list (structured or CSV or legacy)
                     const localOnly = (Array.isArray(this.plugin.settings.localOnlyList) && this.plugin.settings.localOnlyList.length > 0
                         ? this.plugin.settings.localOnlyList.map(e => e?.path || '')
-                        : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || 'notepix-local').split(','))
+                        : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || LOCAL_IMAGES).split(','))
                         .map(s => (s || '').trim())
                         .filter(Boolean)
                         .map(s => s.replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, ""));
@@ -4508,7 +4484,7 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
                         text.inputEl.style.borderColor = 'var(--color-red)';
                         new import_obsidian.Notice("Upload folder cannot be one of the local-only folders.");
                         setTimeout(() => {
-                            text.setValue(this.lastValidUploadFolder || 'notepix-uploads');
+                            text.setValue(this.lastValidUploadFolder || PENDING_IMAGES);
                             text.inputEl.style.borderColor = '';
                         }, 0);
                         return;
@@ -4531,7 +4507,7 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
                     // Conflict check against local-only
                     const localOnly = (Array.isArray(this.plugin.settings.localOnlyList) && this.plugin.settings.localOnlyList.length > 0
                         ? this.plugin.settings.localOnlyList.map(e => e?.path || '')
-                        : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || 'notepix-local').split(','))
+                        : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || LOCAL_IMAGES).split(','))
                         .map(s => (s || '').trim())
                         .filter(Boolean)
                         .map(s => s.replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, ""));
@@ -4615,10 +4591,10 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
                             .onChange(async (val) => {
                                 item.path = val.trim();
                                 // Build conflict sets
-                                const uploadNorm = (this.plugin.settings.uploadImageFolder || 'notepix-uploads').replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, "");
+                                const uploadNorm = (this.plugin.settings.uploadImageFolder || PENDING_IMAGES).replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, "");
                                 const localOnly = (Array.isArray(this.plugin.settings.localOnlyList) && this.plugin.settings.localOnlyList.length > 0
                                     ? this.plugin.settings.localOnlyList.map(e => e?.path || '')
-                                    : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || 'notepix-local').split(','))
+                                    : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || LOCAL_IMAGES).split(','))
                                     .map(s => (s || '').trim())
                                     .filter(Boolean)
                                     .map(s => s.replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, ""));
@@ -4642,10 +4618,10 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
                         btn.setTooltip?.('Choose folder from vault');
                         btn.onClick(() => {
                             const modal = new VaultFolderSuggestModal(this.app, allFolders, async (picked) => {
-                                const uploadNorm = (this.plugin.settings.uploadImageFolder || 'notepix-uploads').replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, "");
+                                const uploadNorm = (this.plugin.settings.uploadImageFolder || PENDING_IMAGES).replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, "");
                                 const localOnly = (Array.isArray(this.plugin.settings.localOnlyList) && this.plugin.settings.localOnlyList.length > 0
                                     ? this.plugin.settings.localOnlyList.map(e => e?.path || '')
-                                    : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || 'notepix-local').split(','))
+                                    : (this.plugin.settings.localOnlyFolders || this.plugin.settings.localImageFolder || LOCAL_IMAGES).split(','))
                                     .map(s => (s || '').trim())
                                     .filter(Boolean)
                                     .map(s => s.replace(/\\\\/g, "/").replace(/^\/+|\/+$/g, ""));
