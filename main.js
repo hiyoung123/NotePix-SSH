@@ -95,7 +95,123 @@ async function decrypt(encryptedString, password) {
 }
 
 // main.ts
+// A dedicated bare cache and a temporary index isolate each operation from
+// working copies. Only commits based on the freshly fetched remote can be pushed.
+class NotePixGit {
+    constructor(settings, vaultRoot, folders) {
+        if (isMobile) throw new Error("Git SSH requires Obsidian Desktop.");
+        const { githubUser: owner, repoName: repo, branchName: branch, sshDirectory: directory } = settings;
+        if (!/^[a-z\d][a-z\d-]*$/i.test(owner) || !/^[\w.-]+$/.test(repo) || /^\.{1,2}$/.test(repo)
+            || !/^[\w][\w./-]*$/.test(branch) || !directory || !require('path').isAbsolute(directory)) {
+            throw new Error("Check the owner, repository, branch and absolute SSH cache directory.");
+        }
+        if (settings.repoVisibility !== 'public') throw new Error("Git SSH requires an explicitly public image repository.");
+        if (settings.useCdn && branch.includes('/')) throw new Error("Use Raw URLs for a branch containing slashes.");
+        Object.assign(this, { owner, repo, branch, directory, vaultRoot, folders });
+        this.remote = 'git@github.com:' + owner + '/' + repo + '.git';
+        this.ref = 'refs/heads/' + branch;
+    }
+
+    async git(args, input = null, env = {}) {
+        const { spawn } = require('child_process');
+        const binary = process.platform === 'darwin' ? '/usr/bin/git' : 'git';
+        return new Promise((resolve, reject) => {
+            const child = spawn(binary, args, {
+                cwd: this.directory, shell: false, windowsHide: true, timeout: 120000,
+                env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_LITERAL_PATHSPECS: '1',
+                    GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o ConnectTimeout=15', ...env }
+            });
+            const out = [], err = [];
+            child.stdout.on('data', chunk => out.push(chunk));
+            child.stderr.on('data', chunk => err.push(chunk));
+            child.on('error', reject);
+            child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
+            child.stdin.end(input);
+            child.on('close', (code, signal) => {
+                if (code === 0) return resolve(Buffer.concat(out).toString('utf8').replace(/\n$/, ''));
+                const detail = Buffer.concat(err).toString('utf8').trim().slice(-500);
+                reject(new Error('Git ' + args[0] + ' failed: ' + (detail || signal || code)));
+            });
+        });
+    }
+
+    async prepare() {
+        const fs = require('fs').promises, path = require('path');
+        const root = await fs.realpath(this.vaultRoot);
+        const target = path.resolve(this.directory);
+        const insideVault = p => p === root || p.startsWith(root + path.sep);
+        if (insideVault(target)) throw new Error("Choose a cache directory outside the vault.");
+        await fs.mkdir(target, { recursive: true, mode: 0o700 });
+        this.directory = await fs.realpath(target);
+        if (insideVault(this.directory)) throw new Error("The cache points into the vault.");
+        const files = await fs.readdir(this.directory);
+        if (files.length === 0) {
+            await this.git(['init', '--bare', '.']);
+            await this.git(['config', '--local', 'notepix.remote', this.remote]);
+        } else if (!files.includes('HEAD') || !files.includes('config') ||
+            await this.git(['rev-parse', '--is-bare-repository']) !== 'true' ||
+            await this.git(['config', '--local', '--get', 'notepix.remote']) !== this.remote) {
+            throw new Error("Use an empty directory or the NotePix SSH cache for this repository.");
+        }
+        await this.git(['check-ref-format', this.ref]);
+    }
+
+    async fetchHead() {
+        await this.prepare();
+        await this.git(['fetch', '--no-tags', '--no-recurse-submodules', this.remote,
+            this.ref + ':refs/notepix/' + this.branch]);
+        return await this.git(['rev-parse', '--verify', 'refs/notepix/' + this.branch + '^{commit}']);
+    }
+
+    checkImage(file) {
+        if (!file || /[\\\x00-\x1f\x7f]/.test(file) || file.split('/').some(p => !p || /^(\.|\.\.|\.git)$/i.test(p))
+            || !/\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i.test(file)
+            || (this.folders.length && !this.folders.some(f => file.startsWith(f + '/')))) {
+            throw new Error("Image path is outside the configured image folders or invalid.");
+        }
+    }
+
+    async list() {
+        const base = await this.fetchHead();
+        const names = await this.git(['ls-tree', '-rz', '--name-only', base, '--', ...this.folders]);
+        return names.split('\0').filter(s => /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i.test(s))
+            .map(path => ({ owner: this.owner, repo: this.repo, branch: this.branch, path, managed: true }));
+    }
+
+    async change(file, bytes) {
+        this.checkImage(file);
+        const base = await this.fetchHead();
+        const entry = await this.git(['ls-tree', '-z', base, '--', file]);
+        const removing = bytes === null;
+        if (removing && !entry) return { ok: false, reason: 'notFound' };
+        if (entry && !entry.startsWith('100644 blob ')) throw new Error("Not a regular image file.");
+        const blob = removing ? null : await this.git(['hash-object', '-w', '--stdin'], Buffer.from(bytes));
+        if (!removing && entry) {
+            if (entry.startsWith('100644 blob ' + blob + '\t')) return { ok: true };
+            throw new Error("Another image already uses this path. Choose a different name.");
+        }
+        const fs = require('fs').promises, path = require('path');
+        const scratch = await fs.mkdtemp(path.join(this.directory, 'index-'));
+        const env = { GIT_INDEX_FILE: path.join(scratch, 'index') };
+        try {
+            await this.git(['read-tree', base], null, env);
+            const info = (removing ? '0 ' + '0'.repeat(40) : '100644 ' + blob) + '\t' + file + '\0';
+            await this.git(['update-index', '-z', '--index-info'], info, env);
+            const tree = await this.git(['write-tree'], null, env);
+            const commit = await this.git(['commit-tree', tree, '-p', base, '-m',
+                removing ? 'chore(images): remove NotePix image' : 'feat(images): add NotePix image']);
+            await this.git(['push', '--no-follow-tags', this.remote, commit + ':' + this.ref]);
+            return { ok: true };
+        } finally {
+            await fs.rm(scratch, { recursive: true, force: true }).catch(() => {});
+        }
+    }
+}
+
+
 var DEFAULT_SETTINGS = {
+    uploadMethod: "api",
+    sshDirectory: "",
     githubUser: "",
     repoName: "",
     encryptedToken: "",
@@ -555,6 +671,11 @@ var MyPlugin = class extends import_obsidian.Plugin {
     }
     async onload() {
         await this.loadSettings();
+        if (this.usesSSH && isMobile) {
+            this.addSettingTab(new GitHubUploaderSettingTab(this.app, this));
+            new import_obsidian.Notice("SSH uploads require desktop. Choose API and reload to upload on mobile.");
+            return;
+        }
         this.addSettingTab(new GitHubUploaderSettingTab(this.app, this));
 
         // Initialize an in-memory cache for private images
@@ -673,7 +794,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
         this.registerEvent(
             this.app.vault.on("create", async (file) => {
                 if (!(file instanceof import_obsidian.TFile)) return;
-                const imageExtensions = ["png", "jpg", "jpeg", "gif", "bmp", "svg"];
+                const imageExtensions = ["png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "avif"];
                 if (!imageExtensions.includes(file.extension.toLowerCase())) return;
 
                 const filePathNorm = file.path.replace(/\\\\/g, "/");
@@ -1020,11 +1141,85 @@ var MyPlugin = class extends import_obsidian.Plugin {
         return null;
     }
 
+    get usesSSH() {
+        return this.settings.uploadMethod === 'ssh';
+    }
+
+    async getOperationAuth() {
+        if (!this.usesSSH) return this.getToken();
+        try {
+            return new NotePixGit(this.settings, this.app.vault.adapter.getBasePath?.(), this.getManagedRepoFolders());
+        } catch (error) {
+            new import_obsidian.Notice(error.message);
+            return null;
+        }
+    }
+
+    runGit(task) {
+        const result = (this.gitQueue || Promise.resolve()).then(task);
+        this.gitQueue = result.catch(() => {});
+        return result;
+    }
+
+    async checkConnection() {
+        const auth = await this.getOperationAuth();
+        if (!auth) return;
+        const notice = new import_obsidian.Notice("Checking repository and branch…", 0);
+        try {
+            if (auth instanceof NotePixGit) {
+                await this.runGit(() => auth.fetchHead());
+            } else {
+                const { githubUser, repoName, branchName } = this.settings;
+                const url = 'https://api.github.com/repos/' +
+                    [githubUser, repoName, 'branches', branchName].map(encodeURIComponent).join('/');
+                const response = await import_obsidian.requestUrl({
+                    url, headers: { Authorization: 'token ' + auth }, throw: false
+                });
+                if (response.status !== 200 || !response.json?.commit?.sha) {
+                    throw new Error('GitHub did not return the branch. Check API access and token permissions.');
+                }
+            }
+            new import_obsidian.Notice("Branch is readable. Write access is checked on upload.");
+        } catch (error) {
+            new import_obsidian.Notice('Connection failed: ' + error.message, 9000);
+        } finally { notice.hide(); }
+    }
+
+    async uploadImageData(filePath, fileData, auth) {
+        if (auth instanceof NotePixGit) {
+            const { owner, repo, branch } = auth;
+            const cdn = this.settings.useCdn;
+            await this.runGit(() => auth.change(filePath, fileData));
+            const path = this.encodeRepoPath(filePath).replace(/\(/g, '%28').replace(/\)/g, '%29');
+            return cdn
+                ? 'https://cdn.jsdelivr.net/gh/' + owner + '/' + repo + '@' + branch + '/' + path
+                : 'https://raw.githubusercontent.com/' + owner + '/' + repo + '/' + branch + '/' + path;
+        }
+        if (this.usesSSH) throw new Error("Upload method changed. Please retry.");
+        const response = await fetch('https://api.github.com/repos/' + this.settings.githubUser + '/' +
+            this.settings.repoName + '/contents/' + this.encodeRepoPath(filePath), {
+            method: 'PUT',
+            headers: { Authorization: 'token ' + auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                message: "feat: Add image '" + filePath.split('/').pop() + "' from Obsidian",
+                content: arrayBufferToBase64(fileData), branch: this.settings.branchName
+            })
+        });
+        let data;
+        try { data = await response.json(); } catch (_) {}
+        if (!response.ok || !data?.content?.sha) {
+            throw new Error('GitHub API: ' + (data?.message || 'invalid upload response (HTTP ' + response.status + ')'));
+        }
+        return null; // API mode resolves public/private links separately.
+    }
+
+
     // Unified token getter: returns a usable GitHub token based on settings/state.
     // - If a decrypted token is already cached in memory, returns it.
     // - If useEncryption is true, prompts (once) to decrypt encryptedToken when first needed.
     // - If useEncryption is false, returns the plainToken from settings (no prompts).
     async getToken() {
+        if (this.usesSSH) return null;
         // In-memory cache takes precedence
         if (this.decryptedToken) return this.decryptedToken;
 
@@ -1048,6 +1243,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
 
     // --- Repo Privacy Detection (cached, 10-min TTL) ---
     async getRepoPrivacy() {
+        if (this.usesSSH) return this.settings.repoVisibility === 'public' ? 'public' : 'unknown';
         const user = (this.settings.githubUser || '').trim();
         const repo = (this.settings.repoName || '').trim();
         if (!user || !repo) return "unknown";
@@ -1175,6 +1371,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
 
     // Debounced mismatch check triggered on file-open (public mode only)
     checkRepoMismatchOnFileOpen(file) {
+        if (this.usesSSH) return;
         if (this._fileOpenDebounceTimer) {
             clearTimeout(this._fileOpenDebounceTimer);
         }
@@ -1386,8 +1583,10 @@ var MyPlugin = class extends import_obsidian.Plugin {
             new import_obsidian.Notice("GitHub User and Repo Name must be configured.");
             return;
         }
-        const token = await this.getToken();
+        const token = await this.getOperationAuth();
         if (!token) return;
+        const sourcePath = this.peekPendingLinkPlaceholder(file.path)?.sourcePath ||
+            this.app.workspace.getActiveViewOfType(import_obsidian.MarkdownView)?.file?.path || '';
         const uploadNotice = new import_obsidian.Notice(`Uploading ${file.name} to GitHub...`, 0);
         try {
             const timestamp = new Date().toISOString().replace(/[-:.]/g, "");
@@ -1397,84 +1596,21 @@ var MyPlugin = class extends import_obsidian.Plugin {
             const newFileName = headingName || `${timestamp}.${file.extension}`;
             const fileData = await (isPaste ? file.readBinary() : this.app.vault.readBinary(file));
 
-            const base64Data = arrayBufferToBase64(fileData);
+
             // byNotePath: use the active note's path to derive the repo folder
             // (best-effort; falls back to global folder when unknown).
             const activeNotePath = activeView?.file?.path || '';
             const filePath = joinRepoPath(this.getRepoFolderForNote(activeNotePath), newFileName);
-            const apiUrl = `https://api.github.com/repos/${this.settings.githubUser}/${this.settings.repoName}/contents/${this.encodeRepoPath(filePath)}`;
-            const requestBody = {
-                message: `feat: Add image '${newFileName}' from Obsidian`,
-                content: base64Data,
-                branch: this.settings.branchName
-            };
-            const response = await fetch(apiUrl, {
-                method: "PUT",
-                headers: {
-                    "Authorization": `token ${token}`,
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify(requestBody)
-            });
+            let finalUrl = await this.uploadImageData(filePath, fileData, token);
             uploadNotice.hide();
-            if (!response.ok) {
-                throw new Error(`GitHub API Error: ${(await response.json()).message}`);
-            }
-
-            let finalUrl;
-            // Determine URL format based on repo visibility mode
-            if (this.settings.repoVisibility === 'private') {
-                // Private mode: self-describing format with owner/repo/branch embedded
-                const encOwner = encodeURIComponent(this.settings.githubUser);
-                const encRepo = encodeURIComponent(this.settings.repoName);
-                const encBranch = encodeURIComponent(this.settings.branchName);
-                const encPath = filePath.split('/').map(encodeURIComponent).join('/');
-                finalUrl = `obsidian://notepix/v2/${encOwner}/${encRepo}/${encBranch}/${encPath}`;
-                new import_obsidian.Notice("Private image link created.");
-            } else if (this.settings.repoVisibility === 'auto') {
-                // Auto mode: detect repo privacy and decide
-                const detectedPrivacy = await this.getRepoPrivacy();
-                if (detectedPrivacy === 'private') {
-                    const encOwner = encodeURIComponent(this.settings.githubUser);
-                    const encRepo = encodeURIComponent(this.settings.repoName);
-                    const encBranch = encodeURIComponent(this.settings.branchName);
-                    const encPath = filePath.split('/').map(encodeURIComponent).join('/');
-                    finalUrl = `obsidian://notepix/v2/${encOwner}/${encRepo}/${encBranch}/${encPath}`;
-                    new import_obsidian.Notice("Private repo detected. Private image link created.");
-                } else {
-                    // Public or unknown — use raw (or CDN if enabled & known-public).
-                    finalUrl = this.buildPublicImageUrl(filePath, detectedPrivacy);
-                    if (detectedPrivacy === 'unknown') {
-                        new import_obsidian.Notice("Could not detect repo privacy. Using public URL as fallback.");
-                    }
-                }
-            } else {
-                // Public mode: standard raw GitHub URL, but if repo is actually private,
-                // prompt user with the same 3-button mismatch modal.
-                const detectedPrivacy = await this.getRepoPrivacy();
-                if (detectedPrivacy === 'private') {
-                    const repoKey = `${(this.settings.githubUser || '').trim()}/${(this.settings.repoName || '').trim()}`;
-                    await this.maybePromptRepoMismatch(repoKey);
-                }
-                // Re-check: user may have switched visibility in the mismatch prompt
-                if (this.settings.repoVisibility !== 'public' && detectedPrivacy === 'private') {
-                    const encOwner = encodeURIComponent(this.settings.githubUser);
-                    const encRepo = encodeURIComponent(this.settings.repoName);
-                    const encBranch = encodeURIComponent(this.settings.branchName);
-                    const encPath = filePath.split('/').map(encodeURIComponent).join('/');
-                    finalUrl = `obsidian://notepix/v2/${encOwner}/${encRepo}/${encBranch}/${encPath}`;
-                } else {
-                    // Public (forced, and not detected private here) — raw or CDN.
-                    finalUrl = this.buildPublicImageUrl(filePath, detectedPrivacy);
-                }
-            }
+            if (!finalUrl) finalUrl = await this.resolveApiImageUrl(filePath);
 
             let replacedLink = true;
             if (isPaste) {
                 const activeView = this.app.workspace.getActiveViewOfType(import_obsidian.MarkdownView);
                 activeView?.editor.replaceSelection(`![](${finalUrl})`);
             } else {
-                replacedLink = await this.replaceLinkInEditor(file.name, finalUrl, file.path);
+                replacedLink = await this.replaceLinkInEditor(file.name, finalUrl, file.path, { sourcePath });
                 if (!replacedLink) {
                     new import_obsidian.Notice(`Could not find the placeholder link for ${file.name}. Local reference left untouched.`);
                 }
@@ -1490,6 +1626,57 @@ var MyPlugin = class extends import_obsidian.Plugin {
             new import_obsidian.Notice(`Upload failed: ${error.message}`);
             console.error("GitHub Uploader Error:", error);
         }
+    }
+
+    async resolveApiImageUrl(filePath) {
+        let finalUrl;
+        // Determine URL format based on repo visibility mode
+        if (this.settings.repoVisibility === 'private') {
+            // Private mode: self-describing format with owner/repo/branch embedded
+            const encOwner = encodeURIComponent(this.settings.githubUser);
+            const encRepo = encodeURIComponent(this.settings.repoName);
+            const encBranch = encodeURIComponent(this.settings.branchName);
+            const encPath = filePath.split('/').map(encodeURIComponent).join('/');
+            finalUrl = `obsidian://notepix/v2/${encOwner}/${encRepo}/${encBranch}/${encPath}`;
+            new import_obsidian.Notice("Private image link created.");
+        } else if (this.settings.repoVisibility === 'auto') {
+            // Auto mode: detect repo privacy and decide
+            const detectedPrivacy = await this.getRepoPrivacy();
+            if (detectedPrivacy === 'private') {
+                const encOwner = encodeURIComponent(this.settings.githubUser);
+                const encRepo = encodeURIComponent(this.settings.repoName);
+                const encBranch = encodeURIComponent(this.settings.branchName);
+                const encPath = filePath.split('/').map(encodeURIComponent).join('/');
+                finalUrl = `obsidian://notepix/v2/${encOwner}/${encRepo}/${encBranch}/${encPath}`;
+                new import_obsidian.Notice("Private repo detected. Private image link created.");
+            } else {
+                // Public or unknown — use raw (or CDN if enabled & known-public).
+                finalUrl = this.buildPublicImageUrl(filePath, detectedPrivacy);
+                if (detectedPrivacy === 'unknown') {
+                    new import_obsidian.Notice("Could not detect repo privacy. Using public URL as fallback.");
+                }
+            }
+        } else {
+            // Public mode: standard raw GitHub URL, but if repo is actually private,
+            // prompt user with the same 3-button mismatch modal.
+            const detectedPrivacy = await this.getRepoPrivacy();
+            if (detectedPrivacy === 'private') {
+                const repoKey = `${(this.settings.githubUser || '').trim()}/${(this.settings.repoName || '').trim()}`;
+                await this.maybePromptRepoMismatch(repoKey);
+            }
+            // Re-check: user may have switched visibility in the mismatch prompt
+            if (this.settings.repoVisibility !== 'public' && detectedPrivacy === 'private') {
+                const encOwner = encodeURIComponent(this.settings.githubUser);
+                const encRepo = encodeURIComponent(this.settings.repoName);
+                const encBranch = encodeURIComponent(this.settings.branchName);
+                const encPath = filePath.split('/').map(encodeURIComponent).join('/');
+                finalUrl = `obsidian://notepix/v2/${encOwner}/${encRepo}/${encBranch}/${encPath}`;
+            } else {
+                // Public (forced, and not detected private here) — raw or CDN.
+                finalUrl = this.buildPublicImageUrl(filePath, detectedPrivacy);
+            }
+        }
+        return finalUrl;
     }
 
     // --- Issue #8: upload images ALREADY embedded in the current note ---
@@ -1512,27 +1699,10 @@ var MyPlugin = class extends import_obsidian.Plugin {
         const suffix = index > 0 ? `-${index}` : "";
         const newFileName = `${timestamp}${suffix}.${file.extension}`;
         const fileData = await this.app.vault.readBinary(file);
-        const base64Data = arrayBufferToBase64(fileData);
+
         const filePath = joinRepoPath(this.getRepoFolderForNote(notePath), newFileName);
-        const apiUrl = `https://api.github.com/repos/${this.settings.githubUser}/${this.settings.repoName}/contents/${this.encodeRepoPath(filePath)}`;
-        const requestBody = {
-            message: `feat: Add image '${newFileName}' from Obsidian`,
-            content: base64Data,
-            branch: this.settings.branchName
-        };
-        const response = await fetch(apiUrl, {
-            method: "PUT",
-            headers: {
-                "Authorization": `token ${token}`,
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify(requestBody)
-        });
-        if (!response.ok) {
-            let message = `HTTP ${response.status}`;
-            try { message = (await response.json()).message || message; } catch (_) { }
-            throw new Error(`GitHub API Error: ${message}`);
-        }
+        const url = await this.uploadImageData(filePath, fileData, token);
+        if (url) return url;
 
         if (linkMode === 'private') {
             const encOwner = encodeURIComponent(this.settings.githubUser);
@@ -1715,7 +1885,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
             return;
         }
 
-        const token = await this.getToken();
+        const token = await this.getOperationAuth();
         if (!token) return;
 
         // Snapshot the note from the live editor if it is the active note, else from disk.
@@ -1773,17 +1943,17 @@ var MyPlugin = class extends import_obsidian.Plugin {
             const url = urlByPath.get(entry.file.path);
             if (!url) continue; // upload failed for this file; leave its link untouched
             // Preserve caption/size by carrying the original alt text through.
-            replacements.push({ source: entry.source, replacement: `![${entry.alt || ''}](${url})` });
-            replacedFilePaths.add(entry.file.path);
+            replacements.push({ path: entry.file.path, source: entry.source, replacement: `![${entry.alt || ''}](${url})` });
         }
 
         const applyReplacements = (text) => {
             if (!text) return { text, count: 0 };
             let out = text;
             let count = 0;
-            for (const { source, replacement } of replacements) {
+            for (const { path, source, replacement } of replacements) {
                 if (!out.includes(source)) continue;
                 out = out.split(source).join(replacement);
+                replacedFilePaths.add(path);
                 count++;
             }
             return { text: out, count };
@@ -1864,6 +2034,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
     // Mirrors the hover-context rules in postProcessImages: never pops a password
     // modal here (editor rendering must stay silent).
     getRenderTokenNoPrompt() {
+        if (this.usesSSH) return null;
         if (this.decryptedToken) return this.decryptedToken;
         if (!this.settings.useEncryption) {
             return (this.settings.plainToken || '').trim() || null;
@@ -2252,6 +2423,14 @@ var MyPlugin = class extends import_obsidian.Plugin {
     // 404 on the SHA lookup is surfaced as 'notFound' so callers decide what it
     // means (delete-initiated => possible case mismatch BP-14; cleanup => already gone BP-5).
     async deleteFileFromGitHub(owner, repo, branch, path, token, _retried = false) {
+        if (token instanceof NotePixGit) {
+            if (owner !== token.owner || repo !== token.repo || branch !== token.branch) {
+                return { ok: false, reason: 'config', message: 'Image is outside the configured SSH repository or branch.' };
+            }
+            try { return await this.runGit(() => token.change(path, null)); }
+            catch (e) { return { ok: false, reason: 'git', message: e.message }; }
+        }
+        if (this.usesSSH) return { ok: false, reason: 'config' };
         if (!owner || !repo || !branch || !path || !token) {
             return { ok: false, reason: 'error', message: 'missing parameters' };
         }
@@ -2486,7 +2665,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
         }
         if (!file) { new import_obsidian.Notice("No active note to update."); return; }
 
-        const token = await this.getToken();
+        const token = await this.getOperationAuth();
         if (!token) return; // getToken already notifies
 
         const refLabel = `${ref.owner}/${ref.repo}/${ref.branch}/${ref.path}`;
@@ -2633,6 +2812,11 @@ var MyPlugin = class extends import_obsidian.Plugin {
     // List image files in the configured repo under the managed folders, with
     // pagination via the Git Trees API (BP-12). Returns [{ path, owner, repo, branch }].
     async listRepoImagesUnderFolders(token) {
+        if (token instanceof NotePixGit) {
+            try { return { ok: true, images: await this.runGit(() => token.list()), truncated: false }; }
+            catch (e) { return { ok: false, reason: e.message, images: [] }; }
+        }
+        if (this.usesSSH) return { ok: false, reason: 'config', images: [] };
         const owner = (this.settings.githubUser || '').trim();
         const repo = (this.settings.repoName || '').trim();
         const branch = (this.settings.branchName || 'main').trim();
@@ -2717,7 +2901,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
         if (!this.settings.githubUser || !this.settings.repoName) {
             new import_obsidian.Notice("GitHub User and Repo Name must be configured."); return;
         }
-        const token = await this.getToken();
+        const token = await this.getOperationAuth();
         if (!token) return;
         const notice = new import_obsidian.Notice("Scanning repository and vault for orphaned images...", 0);
         let result;
@@ -2742,7 +2926,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
     // (serialized to avoid 409 stale-SHA races — BP-6). Halts the batch on a rate
     // limit (BP-22). Orphans have no note links to remove (they're unreferenced).
     async deleteOrphansSequentially(orphans) {
-        const token = await this.getToken();
+        const token = await this.getOperationAuth();
         if (!token) return;
         let deleted = 0, failed = 0;
         const progress = new import_obsidian.Notice(`Deleting 0/${orphans.length}...`, 0);
@@ -3003,7 +3187,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
         const cache = this.repoPrivacyCache;
         const sameRepo = cache && cache.user === (this.settings.githubUser || '').trim()
             && cache.repo === (this.settings.repoName || '').trim();
-        const privacy = sameRepo ? cache.value : 'unknown';
+        const privacy = this.usesSSH ? this.settings.repoVisibility : (sameRepo ? cache.value : 'unknown');
         // If the link points at the configured repo, only offer when it's known
         // PUBLIC. Private → hide (URL won't load); unknown → hide (be safe, don't
         // hand out a possibly-dead URL). Links to OTHER repos are assumed public
@@ -3070,6 +3254,18 @@ var MyPlugin = class extends import_obsidian.Plugin {
     // as rendering. Returns { arrayBuffer, contentType } or null. Works for both
     // private (needs token) and public repos (token optional but fine to send).
     async fetchImageBytes(ref) {
+        if (this.usesSSH) {
+            const url = this.publicUrlForRef(ref);
+            if (!url) return null;
+            try {
+                const response = await import_obsidian.requestUrl({ url, throw: false });
+                const contentType = response.headers?.['content-type'] || '';
+                if (response.status === 200 && contentType.startsWith('image/')) {
+                    return { arrayBuffer: response.arrayBuffer, contentType };
+                }
+            } catch (_) {}
+            return null;
+        }
         if (!ref || ref.ambiguous) return null;
         const token = this.getRenderTokenNoPrompt() || (await this.getToken().catch(() => null));
         if (!token) return null;
@@ -3184,6 +3380,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
     }
 
     async postProcessImages(element, context) {
+        if (this.usesSSH) return this.patchNotepixImagesIn(element);
         this.isHandlingAction = true;
         try {
             const images = Array.from(element.querySelectorAll("img"));
@@ -3658,10 +3855,6 @@ var MyPlugin = class extends import_obsidian.Plugin {
                         newContent = result.value;
                     }
 
-                    // If normalization changed content, persist it even when no direct replacement was needed.
-                    if (!replaced && newContent !== content) {
-                        replaced = true;
-                    }
 
                     return { replaced, newContent };
                 };
@@ -3703,7 +3896,7 @@ var MyPlugin = class extends import_obsidian.Plugin {
                 }
 
                 // Fallback: apply replacement directly to the source note file if known.
-                if (sourcePathHint) {
+                if (sourcePathHint && !canUseActiveEditor) {
                     try {
                         const target = this.app.vault.getAbstractFileByPath(sourcePathHint);
                         if (target instanceof import_obsidian.TFile && target.path.endsWith('.md')) {
@@ -3927,6 +4120,33 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
     display() {
         const { containerEl } = this;
         containerEl.empty();
+        new import_obsidian.Setting(containerEl)
+            .setName("Upload method / 上传方式")
+            .setDesc("Git SSH uses your desktop SSH agent. API supports private images and mobile.")
+            .addDropdown(d => {
+                d.addOption('api', 'GitHub API');
+                if (!isMobile || this.plugin.usesSSH) d.addOption('ssh', 'Git SSH (desktop, public images)');
+                d.setValue(this.plugin.settings.uploadMethod).onChange(async value => {
+                    this.plugin.settings.uploadMethod = value;
+                    this.plugin.resetTokenAndImageCaches();
+                    this.masterPassword = this.githubToken = "";
+                    await this.plugin.saveSettings();
+                    this.display();
+                });
+            });
+        if (this.plugin.usesSSH) {
+            new import_obsidian.Setting(containerEl)
+                .setName("SSH cache directory / 图床缓存目录")
+                .setDesc("Absolute path to a new, empty folder outside the vault. Only public repositories are supported. No Token is used.")
+                .addText(t => t.setValue(this.plugin.settings.sshDirectory).onChange(async value => {
+                    this.plugin.settings.sshDirectory = value.trim();
+                    await this.plugin.saveSettings();
+                }));
+        }
+        new import_obsidian.Setting(containerEl)
+            .setName("Test connection / 测试连接")
+            .setDesc("Checks read access to the configured repository and branch without pushing.")
+            .addButton(b => b.setButtonText("Test").onClick(() => this.plugin.checkConnection()));
         new import_obsidian.Setting(containerEl).setName("GitHub username").addText((text) => text.setPlaceholder("your-name").setValue(this.plugin.settings.githubUser).onChange(async (value) => {
             this.plugin.settings.githubUser = value;
             this.plugin.clearRepoPrivacyCache();
@@ -3948,7 +4168,9 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
         }));
         new import_obsidian.Setting(containerEl)
             .setName("Repository visibility")
-            .setDesc("Auto: detects repo type and adapts. Public/Private: forces the chosen mode.")
+            .setDesc(this.plugin.usesSSH
+                ? "Choose Public to confirm this is a public image repository. Auto and Private block SSH uploads."
+                : "Auto: detects repo type and adapts. Public/Private: forces the chosen mode.")
             .addDropdown(dropdown => dropdown
                 .addOption('auto', 'Auto (Recommended)')
                 .addOption('public', 'Public')
@@ -4510,6 +4732,7 @@ var GitHubUploaderSettingTab = class extends import_obsidian.PluginSettingTab {
             renderRows();
         }
 
+        if (this.plugin.usesSSH) return;
         new import_obsidian.Setting(containerEl).setName("Encryption").setHeading();
         new import_obsidian.Setting(containerEl)
             .setName("Enable encryption")
@@ -4879,7 +5102,7 @@ var MultiDeleteModal = class extends import_obsidian.Modal {
             }));
     }
     async _runDelete(selected) {
-        const token = await this.plugin.getToken();
+        const token = await this.plugin.getOperationAuth();
         if (!token) return;
         // Multi-note guard, decided ONCE for the whole batch.
         const shared = [];

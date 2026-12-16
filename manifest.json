@@ -1,11 +1,11 @@
 {
-	"id": "notepix",
-	"name": "NotePix",
-	"version": "1.5.1",
+	"id": "notepix-ssh",
+	"name": "NotePix SSH",
+	"version": "1.6.0",
 	"minAppVersion": "0.15.0",
-	"description": "Keep your vault lightweight: auto upload pasted screenshots & images to a public or private GitHub repo and replace them with fast hosted links. Encrypted token storage, desktop & mobile.",
-	"author": "AyushParkara",
-	"authorUrl": "https://github.com/AyushParkara",
+	"description": "Upload images via GitHub API or desktop Git over SSH. Personal fork of NotePix with public Raw and CDN links.",
+	"author": "AyushParkara, hiyoung123",
+	"authorUrl": "https://github.com/hiyoung123/NotePix-SSH",
 	"fundingUrl": "https://www.paypal.com/paypalme/AyushParkara",
 	"isDesktopOnly": false
 }

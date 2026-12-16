@@ -1,3 +1,9 @@
+# NotePix SSH
+
+本仓库是 NotePix 的自用 Fork，增加 Git SSH 与 GitHub API 双模式。请先阅读 [安装与使用说明](README-SSH.md)。下方保留上游文档，社区商店和上游发布页提供的是原版。
+
+---
+
 <div align="center">
 
 <!-- LOGO: optional — drop a 128px NotePix logo here once branding is done -->

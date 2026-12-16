@@ -17,3 +17,7 @@ Thumbs.db
 
 # Local planning notes (ignored)
 PROVIDER_EXPANSION_IDEAS.txt
+
+# Self-use packages and local settings
+/dist/
+/data.json
